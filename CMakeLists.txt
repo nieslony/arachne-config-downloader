@@ -4,23 +4,18 @@ project(ArachneConfigDownloader VERSION 1.0.0 LANGUAGES CXX)
 find_package(ECM ${KF_MIN_VERSION} REQUIRED CONFIG)
 set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake ${ECM_MODULE_PATH})
 
-include(KDEInstallDirs)
-include(KDECMakeSettings)
-include(KDECompilerSettings NO_POLICY_SCOPE)
-
 include(FeatureSummary)
 
-find_package(Qt5 REQUIRED COMPONENTS
+find_package(Qt6 REQUIRED COMPONENTS
     Core
+    Concurrent
     Gui
     DBus
     Network
     Widgets
 )
 
-find_package(KF5 REQUIRED COMPONENTS
-    KIO
-)
+find_package(CURL)
 
 set(SOURCES
     src/arachneconfigdownloaderapplication.cpp
@@ -37,6 +32,8 @@ set(SOURCES
     src/nmconnection.h
 )
 
+qt_standard_project_setup()
+
 qt_add_resources(
     SOURCES arachne.qrc
 )
@@ -45,15 +42,13 @@ add_executable(arachne-cdl
     ${SOURCES}
 )
 
-kde_enable_exceptions()
-
 target_link_libraries(arachne-cdl
     Qt::Core
     Qt::Gui
     Qt::DBus
     Qt::Network
     Qt::Widgets
-    KF5::KIOCore
+    CURL::libcurl
 )
 
 install(TARGETS arachne-cdl ${KDE_INSTALL_TARGET_ARGS})

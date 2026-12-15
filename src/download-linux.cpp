@@ -25,11 +25,12 @@
 #include <QMetaType>
 #include <QTextStream>
 #include <QIODevice>
-#include <KIO/CopyJob>
-#include <KJobUiDelegate>
+#include <QtConcurrent/QtConcurrent>
 #include <QSequentialIterable>
 
+#include <curl/curl.h>
 #include <unistd.h>
+#include <string>
 
 struct NmConfiguration {
     QString conName;
@@ -58,84 +59,54 @@ bool ArachneConfigDownloaderApplication::isNmConnectionValid(const Settings& set
     return false;
 }
 
-void ArachneConfigDownloaderApplication::onDownloadNow()
-{
-    Settings &settings = Settings::getInstance();
-    if (!isNmConnectionValid(settings)) {
-        qWarning() << "No valid NM connection active. Skipping download.";
-        return;
-    }
-
-    QString url = settings.adminServerUrl()
-            + ArachneConfigDownloaderApplication::USER_CONFIG_API_PATH
-            + QString::fromUtf8("?format=json");
-    QUrl dest;
-    if (settings.downloadType() == Settings::DownloadType::NETWORK_MANAGER) {
-        QTemporaryFile tmpFile;
-        tmpFile.open();
-        dest = QUrl(QString::fromUtf8("file://") + tmpFile.fileName());
-        tmpFile.close();
-    }
-    else {
-        QString dir = settings.downloadDestination();
-        dir.replace(QString::fromUtf8("~"), QDir::homePath());
-        qDebug() << dir;
-        QFileInfo fileInfo(dir);
-        if (!fileInfo.exists()) {
-            QDir d;
-            d.mkpath(dir);
-        }
-        dest = QUrl(QString::fromUtf8("file://") + dir);
-    }
-    qDebug() << "Downloading " << url << " to " << dest.toString();
-    KIO::CopyJob *copyJob = KIO::copy(QUrl(url), dest, KIO::Overwrite | KIO::DefaultFlags);
-
-    if (copyJob != NULL) {
-        KJobUiDelegate *uiDelegate = new KJobUiDelegate();
-        copyJob->setUiDelegate(uiDelegate);
-        connect(copyJob, &KIO::CopyJob::result,
-                this, &ArachneConfigDownloaderApplication::onDownloadJobResult);
-        if (settings.downloadType() == Settings::DownloadType::NETWORK_MANAGER) {
-            connect(copyJob, &KIO::CopyJob::copyingDone,
-                    this, &ArachneConfigDownloaderApplication::networkManagerCopyJobDone);
-        }
-
-    }
-    else {
-        qDebug() << "Cannot create copy job.";
-    }
+static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
+    size_t totalSize = size * nmemb;
+    static_cast<std::string*>(userp)->append(static_cast<char*>(contents), totalSize);
+    return totalSize;
 }
 
-void ArachneConfigDownloaderApplication::onDownloadJobResult(KJob* job)
+void ArachneConfigDownloaderApplication::onDownloadNow()
 {
-    KIO::CopyJob *copyJob = reinterpret_cast<KIO::CopyJob*>(job);
-    Settings &settings = Settings::getInstance();
+    QString url = Settings::getInstance().adminServerUrl();
 
-    if (job->error() == 0) {
-        qDebug() << "File copied to" << copyJob->destUrl().path();
-        setStatusIcon(SUCCESS);
-        trayIcon->showMessage(QString::fromUtf8("Configuration Updataed"),
-                              QString::fromUtf8("OpenVPN Configuration successfully downloaded"));
-        settings.touchSuccessfulDownload();
-        settings.sync();
-        updateLastDownload();
-    }
-    else {
-        QString msg = QString::fromUtf8("Error downloading %1: %2")
-                          .arg(copyJob->srcUrls().at(0).toString())
-                          .arg(job->errorString());
-        qDebug() << msg;
-        QDateTime lastDownload = settings.lastSuccessfulDownload();
-        QDateTime now = QDateTime::currentDateTimeUtc();
-        if (lastDownload.addMonths(1) < now)
-            setStatusIcon(FAILED);
-        else if (lastDownload.addDays(1) < now)
-            setStatusIcon(OUTDATED);
-        else
-            setStatusIcon(SUCCESS);
+    auto future =  QtConcurrent::run([url]() {
+        // curl_global_init(CURL_GLOBAL_DEFAULT);
 
-        trayIcon->showMessage(QString::fromUtf8("Error"), msg, QSystemTrayIcon::MessageIcon::Critical);
-   }
+        CURL* curl = curl_easy_init();
+        std::string readBuffer;
+
+        if (curl) {
+            // URL setzen (QString in C-String umwandeln)
+            curl_easy_setopt(curl, CURLOPT_URL, url.toUtf8().constData());
+
+            // Callback und Zielpuffer festlegen
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+
+            // SPNEGO / Kerberos aktivieren
+            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, (long)CURLAUTH_NEGOTIATE);
+
+            // Wichtig: Leerer Benutzername/Passwort (":"), damit das vorhandene
+            // Kerberos-Ticket aus dem Cache (kinit / Windows-Login) genutzt wird
+            curl_easy_setopt(curl, CURLOPT_USERPWD, ":");
+
+            // Anfrage ausführen (blockiert den aktuellen Thread!)
+            CURLcode res = curl_easy_perform(curl);
+
+            if (res != CURLE_OK) {
+                qWarning() <<
+                    "Cannot download " << url << ": " <<
+                    curl_easy_strerror(res);
+            }
+            else {
+                QString::fromStdString(readBuffer);
+            }
+
+            curl_easy_cleanup(curl);
+        }
+
+        QString config = QString::fromStdString(readBuffer);
+    });
 }
 
 void addKeyValue(QDBusArgument &arg, const QString &key, const QVariant &value)
@@ -144,38 +115,6 @@ void addKeyValue(QDBusArgument &arg, const QString &key, const QVariant &value)
     qInfo() << key << value.toString();
     arg << key << value.toString();
     arg.endStructure();
-}
-
-void ArachneConfigDownloaderApplication::networkManagerCopyJobDone(
-        KIO::Job* job, const QUrl& from, const QUrl &to, const QDateTime&, bool, bool
-        )
-{
-    QFile f(to.path());
-    f.open(QIODevice::ReadOnly | QIODevice::Text);
-    QByteArray jsonStr(f.readAll());
-    f.close();
-    f.remove();
-
-    if (job->error() != 0) {
-        qWarning() << QString::fromUtf8("Error downloading from %1: %2")
-            .arg(from.toString())
-                          .arg(job->errorString());
-        return;
-    }
-
-    QString conUuid = Settings::getInstance().connectionUuid();
-    qDebug() << "Found connetionUuid in settings: " << conUuid;
-    try {
-        if (conUuid.isEmpty())
-            addNetworkManagerConnection(jsonStr);
-        else
-            updateNetworkManagerConnection(conUuid, jsonStr);
-    }
-    catch (NMException &ex) {
-        qCritical() << QString::fromUtf8("Error processing result URL: %1: %2")
-                        .arg(from.toString())
-                        .arg(ex.msg());
-    }
 }
 
 void ArachneConfigDownloaderApplication::buildDBusArgument(
