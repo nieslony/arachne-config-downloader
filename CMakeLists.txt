@@ -3,6 +3,7 @@ project(ArachneConfigDownloader VERSION 1.0.0 LANGUAGES CXX)
 
 find_package(ECM ${KF_MIN_VERSION} REQUIRED CONFIG)
 set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake ${ECM_MODULE_PATH})
+set(CMAKE_CXX_STANDARD 20)
 
 include(FeatureSummary)
 
