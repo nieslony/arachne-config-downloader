@@ -4,11 +4,9 @@
 #include "nmconnection.h"
 
 #include <QTemporaryFile>
-#include <QFileInfo>
 #include <QUrl>
 #include <QHostAddress>
 #include <QDateTime>
-#include <QDir>
 #include <QDebug>
 #include <QtEndian>
 #include <QJsonArray>
@@ -25,12 +23,11 @@
 #include <QMetaType>
 #include <QTextStream>
 #include <QIODevice>
-#include <QtConcurrent/QtConcurrent>
 #include <QSequentialIterable>
+#include <QFileInfo>
+#include <QDir>
 
-#include <curl/curl.h>
 #include <unistd.h>
-#include <string>
 
 struct NmConfiguration {
     QString conName;
@@ -57,56 +54,6 @@ bool ArachneConfigDownloaderApplication::isNmConnectionValid(const Settings& set
     }
 
     return false;
-}
-
-static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-    size_t totalSize = size * nmemb;
-    static_cast<std::string*>(userp)->append(static_cast<char*>(contents), totalSize);
-    return totalSize;
-}
-
-void ArachneConfigDownloaderApplication::onDownloadNow()
-{
-    QString url = Settings::getInstance().adminServerUrl();
-
-    auto future =  QtConcurrent::run([url]() {
-        // curl_global_init(CURL_GLOBAL_DEFAULT);
-
-        CURL* curl = curl_easy_init();
-        std::string readBuffer;
-
-        if (curl) {
-            // URL setzen (QString in C-String umwandeln)
-            curl_easy_setopt(curl, CURLOPT_URL, url.toUtf8().constData());
-
-            // Callback und Zielpuffer festlegen
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-
-            // SPNEGO / Kerberos aktivieren
-            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, (long)CURLAUTH_NEGOTIATE);
-
-            // Wichtig: Leerer Benutzername/Passwort (":"), damit das vorhandene
-            // Kerberos-Ticket aus dem Cache (kinit / Windows-Login) genutzt wird
-            curl_easy_setopt(curl, CURLOPT_USERPWD, ":");
-
-            // Anfrage ausführen (blockiert den aktuellen Thread!)
-            CURLcode res = curl_easy_perform(curl);
-
-            if (res != CURLE_OK) {
-                qWarning() <<
-                    "Cannot download " << url << ": " <<
-                    curl_easy_strerror(res);
-            }
-            else {
-                QString::fromStdString(readBuffer);
-            }
-
-            curl_easy_cleanup(curl);
-        }
-
-        QString config = QString::fromStdString(readBuffer);
-    });
 }
 
 void addKeyValue(QDBusArgument &arg, const QString &key, const QVariant &value)
@@ -356,4 +303,18 @@ void ArachneConfigDownloaderApplication::enableSystemTrayExtension()
         qWarning() << ex.msg();
     }
     qDebug() << "finished";
+}
+
+void ArachneConfigDownloaderApplication::writeNmConfig(QByteArray &jsonStr) {
+    QString conUuid = Settings::getInstance().connectionUuid();
+    try {
+        if (conUuid.isEmpty())
+            addNetworkManagerConnection(jsonStr);
+        else
+            updateNetworkManagerConnection(conUuid, jsonStr);
+    }
+    catch (NMException &ex) {
+        qCritical() << QString::fromUtf8("Error processing result URL: %1")
+            .arg(ex.msg());
+    }
 }

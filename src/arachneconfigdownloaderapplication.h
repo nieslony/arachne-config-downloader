@@ -43,7 +43,9 @@ private:
     void createTrayIcon();
     void setStatusIcon(DownloadStatus);
     void updateLastDownload(const QDateTime&when = QDateTime::currentDateTimeUtc());
+    void writeOvpnConfig(QByteArray &buffer);
 #ifdef Q_OS_LINUX
+    void writeNmConfig(QByteArray &jsonStr);
     bool isNmConnectionValid(const Settings&);
     void addNetworkManagerConnection(const QByteArray&json);
     void updateNetworkManagerConnection(

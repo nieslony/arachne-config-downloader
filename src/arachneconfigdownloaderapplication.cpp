@@ -3,6 +3,10 @@
 #include <QAction>
 #include <QDesktopServices>
 #include <QUrl>
+#include <QFileInfo>
+#include <QDir>
+
+#include <curl/curl.h>
 
 #include "arachneconfigdownloaderapplication.h"
 #include "settingsdialog.h"
@@ -128,4 +132,104 @@ void ArachneConfigDownloaderApplication::setStatusIcon(DownloadStatus status)
     }
 
         trayIcon->setIcon(QIcon(QIcon(iconName).pixmap(128)));
+}
+
+static size_t writeCallback(char *data, size_t size, size_t nmemb,
+                            void *userData)
+{
+    auto *output = static_cast<QByteArray *>(userData);
+    const size_t bytes = size * nmemb;
+    output->append(data, static_cast<qsizetype>(bytes));
+    return bytes;
+}
+
+void ArachneConfigDownloaderApplication::writeOvpnConfig(QByteArray &buffer) {
+    Settings &settings = Settings::getInstance();
+    QString dir = settings.downloadDestination();
+    dir.replace(QString::fromUtf8("~"), QDir::homePath());
+    QFileInfo fileInfo(dir);
+    if (!fileInfo.exists()) {
+        QDir d;
+        d.mkpath(dir);
+    }
+    QString fileName = dir + "/Arachne.ovpn";
+
+    qInfo() << "Writing " << fileName;
+    QFile f(fileName);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        qWarning() <<
+            "Cannot open " << fileName << ": " <<
+            f.errorString();
+        return;
+    }
+    f.write(buffer);
+    f.close();
+
+}
+
+void ArachneConfigDownloaderApplication::onDownloadNow()
+{
+    Settings &settings = Settings::getInstance();
+    QString url = settings.adminServerUrl() + ArachneConfigDownloaderApplication::USER_CONFIG_API_PATH;
+
+    switch (settings.downloadType()) {
+    case Settings::NETWORK_MANAGER:
+        url += QString::fromUtf8("?format=json");
+        break;
+    case Settings::OVPN:
+        break;
+    }
+    qInfo() << "Getting " << url;
+
+    // curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    CURL* curl = curl_easy_init();
+    QByteArray readBuffer;
+
+    if (curl) {
+        // URL setzen (QString in C-String umwandeln)
+        curl_easy_setopt(curl, CURLOPT_URL, url.toUtf8().constData());
+
+        if (settings.ignoreSslErrors()) {
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        }
+
+        // Callback und Zielpuffer festlegen
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+
+        // SPNEGO / Kerberos aktivieren
+        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, (long)CURLAUTH_NEGOTIATE);
+
+        // Wichtig: Leerer Benutzername/Passwort (":"), damit das vorhandene
+        // Kerberos-Ticket aus dem Cache (kinit / Windows-Login) genutzt wird
+        curl_easy_setopt(curl, CURLOPT_USERPWD, ":");
+
+        // Anfrage ausführen (blockiert den aktuellen Thread!)
+        CURLcode res = curl_easy_perform(curl);
+
+        if (res != CURLE_OK) {
+            qWarning() <<
+                "Cannot download " << url << ": " <<
+                curl_easy_strerror(res);
+        }
+        else {
+            switch (settings.downloadType()) {
+            case Settings::NETWORK_MANAGER:
+                writeNmConfig(readBuffer);
+                break;
+            case Settings::OVPN:
+                writeOvpnConfig(readBuffer);
+                break;
+            }
+            setStatusIcon(SUCCESS);
+            trayIcon->showMessage(QString::fromUtf8("Configuration Updataed"),
+                                  QString::fromUtf8("OpenVPN Configuration successfully downloaded"));
+            settings.touchSuccessfulDownload();
+            settings.sync();
+            updateLastDownload();
+        }
+
+        curl_easy_cleanup(curl);
+    }
 }
